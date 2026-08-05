@@ -43,9 +43,12 @@ class TicketOut(BaseModel):
 
 class ChatStartRequest(BaseModel):
     user_id: str = Field(..., description="Rider or customer ID starting the conversation")
-    trip_id: Optional[str] = Field(None, description="Related trip ID, if this is a rideshare issue")
-    order_id: Optional[str] = Field(None, description="Related Uber Eats order ID, if applicable")
-    message: str = Field(..., description="The rider/customer's opening message describing the issue")
+    trip_id: Optional[str] = Field(None, description="Related trip ID, if already known (skips the ID-request step)")
+    order_id: Optional[str] = Field(None, description="Related Uber Eats order ID, if already known (skips the ID-request step)")
+    message: Optional[str] = Field(
+        None,
+        description="Optional opening message (e.g. 'Hi'). Not required — the agent greets and asks for the ride/order ID itself either way.",
+    )
 
 
 class ChatReplyRequest(BaseModel):

@@ -25,8 +25,13 @@ CLASSIFY_PROMPT = ChatPromptTemplate.from_messages(
             "You are a classifier for an Uber customer support system. "
             "Classify the rider/customer complaint into exactly one category from "
             f"this fixed list: {', '.join(CATEGORY_VALUES)}. "
+            "Use 'cancellation_fee_dispute' specifically when the rider is disputing ONE "
+            "named add-on fee that was charged on top of the fare — a cancellation fee, "
+            "toll, cleaning fee, or wait-time fee they believe is wrong or unfair. "
             "Use 'refund_request' only as a catch-all for billing/refund complaints "
-            "that don't fit a more specific category. Use 'other' if truly none apply.",
+            "that don't fit a more specific category (e.g. the whole fare seems too high, "
+            "general dissatisfaction, no single disputed fee line item). "
+            "Use 'other' if truly none apply.",
         ),
         ("human", "{complaint_text}"),
     ]

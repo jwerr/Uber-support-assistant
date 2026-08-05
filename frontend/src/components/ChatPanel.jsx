@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 
-const SAMPLE_ISSUES = [
+const SAMPLE_REPLIES = [
   { label: "Driver did not arrive", text: "My driver never showed up and I waited 15 minutes at the pickup spot." },
   { label: "Charged twice", text: "I was charged twice for the same ride, please refund the extra charge." },
   { label: "Lost item", text: "I left my phone in the car after my trip, can you help me get it back?" },
@@ -40,7 +40,6 @@ export default function ChatPanel({ onResolved }) {
   const [userId, setUserId] = useState("");
   const [tripId, setTripId] = useState("");
   const [orderId, setOrderId] = useState("");
-  const [firstMessage, setFirstMessage] = useState("");
 
   const [sessionId, setSessionId] = useState(null);
   const [messages, setMessages] = useState([]); // [{role, content}]
@@ -82,7 +81,6 @@ export default function ChatPanel({ onResolved }) {
     setSummary(null);
     setReplyText("");
     setError(null);
-    setFirstMessage("");
   }
 
   async function handleStart(e) {
@@ -94,13 +92,12 @@ export default function ChatPanel({ onResolved }) {
         user_id: userId,
         trip_id: tripId || null,
         order_id: orderId || null,
-        message: firstMessage,
       });
       setSessionId(res.session_id);
-      setMessages([
-        { role: "user", content: firstMessage },
-        { role: "agent", content: res.agent_message },
-      ]);
+      // The agent speaks first — greeting + asking for the ride/order ID
+      // (or, if one was already given via the shortcut below, straight into
+      // presenting what it found).
+      setMessages([{ role: "agent", content: res.agent_message }]);
       setAwaitingUser(res.awaiting_user);
       setCompleted(res.completed);
     } catch (err) {
@@ -139,12 +136,12 @@ export default function ChatPanel({ onResolved }) {
       <div className="card">
         <h2 style={{ marginTop: 0 }}>Chat with the support agent</h2>
         <p className="muted">
-          Pick a sample trip/order, describe what happened, and start the conversation. The
-          agent will look up the case and ask you a confirming question before it resolves
-          anything — this isn't a one-shot form, it's an actual back-and-forth.
+          Just click start — the agent will greet you and ask for your ride ID or order ID
+          itself, then walk through what happened and what to do about it. This is a real
+          back-and-forth, not a one-shot form.
         </p>
 
-        <label>Quick-fill from a sample trip</label>
+        <label>Optional shortcut: quick-fill from a sample trip (skips the ID question)</label>
         <select
           value={tripId}
           onChange={(e) => {
@@ -186,34 +183,7 @@ export default function ChatPanel({ onResolved }) {
           <label>Order ID (optional)</label>
           <input value={orderId} onChange={(e) => setOrderId(e.target.value)} placeholder="order_..." />
 
-          <label>What happened?</label>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
-            {SAMPLE_ISSUES.map((s) => (
-              <button
-                key={s.label}
-                type="button"
-                onClick={() => setFirstMessage(s.text)}
-                style={{
-                  fontSize: 12,
-                  padding: "4px 10px",
-                  borderRadius: 999,
-                  border: "1px solid #ddd",
-                  background: "#fafafa",
-                  cursor: "pointer",
-                }}
-              >
-                {s.label}
-              </button>
-            ))}
-          </div>
-          <textarea
-            value={firstMessage}
-            onChange={(e) => setFirstMessage(e.target.value)}
-            placeholder="Describe the issue..."
-            required
-          />
-
-          <button className="primary" type="submit" disabled={loading}>
+          <button className="primary" type="submit" disabled={loading || !userId.trim()}>
             {loading ? "Starting..." : "Start conversation"}
           </button>
         </form>
@@ -261,18 +231,39 @@ export default function ChatPanel({ onResolved }) {
       )}
 
       {!completed && (
-        <form onSubmit={handleReply} style={{ display: "flex", gap: 8, marginTop: 8 }}>
-          <input
-            style={{ flex: 1 }}
-            value={replyText}
-            onChange={(e) => setReplyText(e.target.value)}
-            placeholder={awaitingUser ? "Type your reply..." : "..."}
-            disabled={loading}
-          />
-          <button className="primary" style={{ marginTop: 0 }} type="submit" disabled={loading || !replyText.trim()}>
-            {loading ? "..." : "Send"}
-          </button>
-        </form>
+        <>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", margin: "8px 0" }}>
+            {SAMPLE_REPLIES.map((s) => (
+              <button
+                key={s.label}
+                type="button"
+                onClick={() => setReplyText(s.text)}
+                style={{
+                  fontSize: 12,
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  border: "1px solid #ddd",
+                  background: "#fafafa",
+                  cursor: "pointer",
+                }}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+          <form onSubmit={handleReply} style={{ display: "flex", gap: 8 }}>
+            <input
+              style={{ flex: 1 }}
+              value={replyText}
+              onChange={(e) => setReplyText(e.target.value)}
+              placeholder={awaitingUser ? "Type your reply..." : "..."}
+              disabled={loading}
+            />
+            <button className="primary" style={{ marginTop: 0 }} type="submit" disabled={loading || !replyText.trim()}>
+              {loading ? "..." : "Send"}
+            </button>
+          </form>
+        </>
       )}
 
       {error && <div className="error-box">{error}</div>}

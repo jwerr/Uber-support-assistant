@@ -62,25 +62,48 @@ ticket after they reply. See "Chat flow" below for how this is implemented.
 The frontend's "Chat with agent" tab and two API endpoints drive a real
 back-and-forth conversation instead of resolving on the first message:
 
-- `POST /api/chat/start` — `{user_id, trip_id?, order_id?, message}`. Runs
-  the graph from classification through drafting a recommendation, then the
-  agent asks one confirming question and the graph **pauses**. Returns
-  `{session_id, agent_message, awaiting_user: true}`.
+- `POST /api/chat/start` — `{user_id, trip_id?, order_id?, message?}`.
+  Nothing about the issue is required to start — the agent greets the rider
+  and asks for the ride/order ID itself (`trip_id`/`order_id` are just an
+  optional shortcut, e.g. from a UI quick-fill, that skips straight past
+  that question). Returns `{session_id, agent_message, awaiting_user: true,
+  completed: false}`.
 - `POST /api/chat/{session_id}/reply` — `{message}`. Resumes the paused
-  graph with the rider's reply, folds it into the final response, and
-  finalizes the ticket (including escalation if applicable). Returns the
-  same shape as the old `/api/complaints` response, plus `completed: true`.
+  graph with the rider's latest reply. Depending on where the conversation
+  currently is, this: parses a `trip_`/`order_` ID out of the reply and
+  moves on (looping back to ask again if it doesn't match a real record);
+  or takes a free-text answer to "what happened" and uses it to classify
+  the issue and draft a resolution; or incorporates a reply to the final
+  confirming question and finalizes the ticket (including escalation if
+  applicable). Check `awaiting_user`/`completed` on the response to see
+  which happened.
 - `GET /api/chat/{session_id}` — full transcript, for reloading a session or
   the ticket dashboard.
 
-Under the hood, this uses LangGraph's `interrupt_before=["incorporate_reply"]`
-(see `backend/app/agent/graph.py`) with a `MemorySaver` checkpointer keyed by
-`session_id` as the thread ID — `start_conversation()` runs up to the pause,
-`continue_conversation()` calls `graph.update_state(...)` then
-`graph.invoke(None, config)` to resume exactly where it left off. Because
-`MemorySaver` is in-process memory, conversations don't survive a backend
-restart — swap in a Postgres- or Redis-backed checkpointer for real
-persistence across restarts/multiple workers.
+The intake order mirrors a real support conversation, not a form: **greet →
+ask for the ride/order ID → look it up and present what was found → ask how
+it went / what the problem was → classify + search policy + draft a
+resolution → ask one confirming question → resolve**. Classification only
+happens after the rider has actually described the problem — it does not
+run upfront off of nothing.
+
+Under the hood, this uses LangGraph with **three** interrupt points —
+`interrupt_before=["capture_ride_id", "capture_problem", "incorporate_reply"]`
+(see `backend/app/agent/graph.py`) — and a `MemorySaver` checkpointer keyed
+by `session_id` as the thread ID. `start_conversation()` runs up to whichever
+pause comes first (skipping the ID question entirely if one was already
+supplied); `continue_conversation()` calls `graph.update_state(...)` then
+`graph.invoke(None, config)` to resume exactly where it left off; and
+`get_pending_question()` inspects the graph's current position (via
+`graph.get_state(config).next`) to figure out which of the three questions —
+if any — is still outstanding, and pulls the right one
+(`id_request_question` / `problem_question` / `confirmation_question`) out
+of the checkpointed state. The ID-capture step uses a simple regex
+(`\b(trip|order)_[A-Za-z0-9_]+\b`) to pull an ID out of free text like "it's
+trip_no_show1, he ran a red light", so the rider doesn't have to type the ID
+and nothing else. Because `MemorySaver` is in-process memory, conversations
+don't survive a backend restart — swap in a Postgres- or Redis-backed
+checkpointer for real persistence across restarts/multiple workers.
 
 The original one-shot `POST /api/complaints` endpoint still works (kept for
 backward compatibility / quick API testing) — `run_agent()` now just drives
@@ -123,8 +146,10 @@ real user reply, so it still returns a finished ticket in a single call.
 
 On first boot, the backend automatically creates the Postgres tables and
 seeds sample trips/orders/payments (see `backend/app/seed_data.py`) covering
-every issue category, so you can try the workflow immediately from the UI's
-"quick-fill" dropdowns.
+every issue category — including two trips for `cancellation_fee_dispute`
+(`trip_feedispute1`: a small single disputed cancellation fee; `trip_feedispute2`:
+a disputed toll + cleaning fee combo large enough to trigger escalation) —
+so you can try the workflow immediately from the UI's "quick-fill" dropdowns.
 
 ## Running the backend without Docker (optional)
 
@@ -138,6 +163,30 @@ export REDIS_URL=redis://localhost:6379/0
 uvicorn app.main:app --reload
 ```
 (Requires a local Postgres and Redis, e.g. `docker compose up postgres redis`.)
+
+## Testing
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+pytest tests/ -v
+```
+
+- `tests/test_calculate_refund_fee_dispute.py` — runs `calculate_refund()`
+  against a real throwaway SQLite database (no Postgres/Docker needed) to
+  verify the `cancellation_fee_dispute` category: single-fee refunds,
+  multi-fee itemization, the "no disputed fee found" case, the generic
+  $100 escalation threshold firing on the new category, and the
+  duplicate-refund guard blocking a second payout on the same trip.
+- `tests/test_classifier_ambiguous.py` — feeds the deliberately low-signal
+  complaints in `tests/fixtures/ambiguous_complaints.json` (e.g. "I need my
+  money back," "the app says completed, but it is not") through the real
+  `classify_issue()` LLM call. Skipped automatically unless `OPENAI_API_KEY`
+  is set. These aren't meant to have one "correct" category — the point is
+  confirming the classifier always returns a valid category and tends to
+  score these lower-confidence than a clear-cut complaint, which is what
+  should be driving the agent toward its clarifying-question turn instead
+  of guessing.
 
 ## API quick reference
 

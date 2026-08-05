@@ -11,6 +11,13 @@ class AgentState(TypedDict, total=False):
     # --- classification ---
     category: str  # IssueCategory value
 
+    # --- ride/order ID collection turn (graph pauses here if no ID was given) ---
+    id_request_question: Optional[str]
+    id_lookup_failed: bool
+
+    # --- "here's what I found, what happened?" turn ---
+    problem_question: Optional[str]
+
     # --- retrieval ---
     trip_details: Optional[dict]
     payment_details: Optional[dict]

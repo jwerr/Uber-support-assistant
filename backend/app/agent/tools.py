@@ -56,6 +56,10 @@ def get_trip_details(trip_id: Optional[str] = None, order_id: Optional[str] = No
                 "distance_miles": trip.distance_miles,
                 "requested_at": trip.requested_at.isoformat() if trip.requested_at else None,
                 "completed_at": trip.completed_at.isoformat() if trip.completed_at else None,
+                "cancellation_fee_usd": trip.cancellation_fee_usd or 0.0,
+                "toll_fee_usd": trip.toll_fee_usd or 0.0,
+                "cleaning_fee_usd": trip.cleaning_fee_usd or 0.0,
+                "wait_time_fee_usd": trip.wait_time_fee_usd or 0.0,
             }
             cache_set_json(cache_key, result)
             return result
@@ -169,13 +173,27 @@ def _latest_card_last4(db, trip_id: Optional[str], order_id: Optional[str]) -> O
     return payment.card_last4 if payment else None
 
 
+def _existing_refunds(db, trip_id: Optional[str], order_id: Optional[str]) -> list["SupportTicket"]:
+    """Finds any PRIOR tickets (from earlier conversations) that already
+    issued a refund for this same trip/order — used to block issuing a
+    second refund for something already paid out."""
+    if not trip_id and not order_id:
+        return []
+    query = db.query(SupportTicket).filter(
+        SupportTicket.refund_amount_usd.isnot(None), SupportTicket.refund_amount_usd > 0
+    )
+    query = query.filter(SupportTicket.trip_id == trip_id) if trip_id else query.filter(SupportTicket.order_id == order_id)
+    return query.order_by(SupportTicket.created_at).all()
+
+
 @tool
 def calculate_refund(category: str, trip_id: Optional[str] = None, order_id: Optional[str] = None) -> dict:
     """Calculate the recommended refund for a given issue category
     (driver_no_show, duplicate_charge, lost_item, incorrect_pickup,
-    unsafe_driving, refund_request, missing_item) using trip/order/payment
-    data. Returns a structured breakdown (not just a total) so the reply can
-    itemize exactly what's being refunded, where it's going, and when."""
+    unsafe_driving, refund_request, missing_item, cancellation_fee_dispute)
+    using trip/order/payment data. Returns a structured breakdown (not just a
+    total) so the reply can itemize exactly what's being refunded, where
+    it's going, and when."""
     db = SessionLocal()
     try:
         breakdown: list[dict] = []
@@ -206,6 +224,28 @@ def calculate_refund(category: str, trip_id: Optional[str] = None, order_id: Opt
                 amount = min(5.0, round(trip.fare_usd * 0.2, 2))
                 breakdown.append({"label": "Pickup-location goodwill credit", "amount_usd": amount})
                 explanation = "Partial goodwill refund for pickup location discrepancy."
+
+        elif category == IssueCategory.cancellation_fee_dispute.value:
+            trip = db.get(Trip, trip_id) if trip_id else None
+            if trip:
+                fee_labels = [
+                    ("cancellation_fee_usd", "Cancellation fee"),
+                    ("toll_fee_usd", "Toll charge"),
+                    ("cleaning_fee_usd", "Cleaning fee"),
+                    ("wait_time_fee_usd", "Wait-time fee"),
+                ]
+                for field, label in fee_labels:
+                    amount = getattr(trip, field, None) or 0.0
+                    if amount > 0:
+                        breakdown.append({"label": f"{label} (disputed, refunded in full)", "amount_usd": round(amount, 2)})
+                if breakdown:
+                    explanation = (
+                        f"Refunding {len(breakdown)} disputed fee line item(s) in full — these are "
+                        "add-on charges separate from the trip fare, so they're refunded outright "
+                        "rather than as a partial goodwill credit."
+                    )
+                else:
+                    explanation = "No disputed fee (cancellation/toll/cleaning/wait-time) found on this trip's record."
 
         elif category == IssueCategory.unsafe_driving.value:
             trip = db.get(Trip, trip_id) if trip_id else None
@@ -238,6 +278,30 @@ def calculate_refund(category: str, trip_id: Optional[str] = None, order_id: Opt
                 explanation = "Partial goodwill refund (~30% of fare) for general service complaint."
 
         total = round(sum(b["amount_usd"] for b in breakdown), 2)
+
+        # --- guard against issuing a second refund for something already paid out ---
+        prior_tickets = _existing_refunds(db, trip_id, order_id) if total > 0 else []
+        if prior_tickets:
+            already_refunded_total = round(sum(t.refund_amount_usd for t in prior_tickets), 2)
+            most_recent = prior_tickets[-1]
+            return {
+                "refund_amount_usd": 0.0,
+                "currency": "USD",
+                "eligible": False,
+                "explanation": (
+                    f"No additional refund — ${already_refunded_total:.2f} was already refunded for this "
+                    f"trip/order on ticket {most_recent.id} "
+                    f"({most_recent.created_at.strftime('%b %d, %Y')}). Flagged for human review instead "
+                    f"of auto-approving a second refund."
+                ),
+                "breakdown": [],
+                "refund_method": None,
+                "refund_timeline_days": None,
+                "already_refunded": True,
+                "prior_ticket_id": most_recent.id,
+                "prior_refund_amount_usd": already_refunded_total,
+            }
+
         card_last4 = _latest_card_last4(db, trip_id, order_id) if total > 0 else None
 
         return {
@@ -248,6 +312,7 @@ def calculate_refund(category: str, trip_id: Optional[str] = None, order_id: Opt
             "breakdown": breakdown,
             "refund_method": f"original payment method (card ending {card_last4})" if card_last4 else "original payment method",
             "refund_timeline_days": REFUND_TIMELINE_DAYS if total > 0 else None,
+            "already_refunded": False,
         }
     finally:
         db.close()

@@ -53,6 +53,7 @@ class IssueCategory(str, enum.Enum):
     unsafe_driving = "unsafe_driving"
     refund_request = "refund_request"
     missing_item = "missing_item"
+    cancellation_fee_dispute = "cancellation_fee_dispute"
     other = "other"
 
 
@@ -72,6 +73,14 @@ class Trip(Base):
     distance_miles = Column(Float, nullable=True)
     requested_at = Column(DateTime, default=datetime.utcnow)
     completed_at = Column(DateTime, nullable=True)
+
+    # Individually-itemized fees that a rider can dispute without disputing
+    # the whole fare (cancellation_fee_dispute category). Each defaults to 0
+    # and is only non-zero on trips seeded to exercise that dispute type.
+    cancellation_fee_usd = Column(Float, nullable=True, default=0.0)
+    toll_fee_usd = Column(Float, nullable=True, default=0.0)
+    cleaning_fee_usd = Column(Float, nullable=True, default=0.0)
+    wait_time_fee_usd = Column(Float, nullable=True, default=0.0)
 
     payments = relationship("Payment", back_populates="trip")
 

@@ -1,29 +1,52 @@
 """LangGraph workflow implementing:
 
-    complaint -> classify -> retrieve trip/order info -> search policy
-              -> determine action -> ask a confirming question
-              -> [PAUSE — wait for the rider/customer to reply]
-              -> incorporate reply -> generate response
-              -> escalate high-risk cases to a human -> create ticket
+    start -> greet + ask for ride/order ID (skipped if already given)
+          -> [PAUSE — wait for the rider/customer to provide it]
+          -> (retry the ask if it doesn't parse or doesn't match anything)
+          -> retrieve trip/order info -> present what was found, ask what happened
+          -> [PAUSE — wait for the rider/customer to describe the issue]
+          -> classify the issue -> search policy -> determine action
+          -> ask a confirming question
+          -> [PAUSE — wait for the rider/customer to reply]
+          -> incorporate reply -> generate response
+          -> escalate high-risk cases to a human -> create ticket
+
+This intentionally mirrors how a real support intake goes: greet, get the
+ID, confirm what you're looking at, THEN ask what happened — not the other
+way around. Classification only runs once the rider has actually described
+the problem (in reply to "how did it go / what happened"), not before.
 
 Each step is a graph node operating on a shared `AgentState`. The six tools
 (get_trip_details, check_payment, calculate_refund, search_support_policy,
 create_support_ticket, notify_safety_team) are invoked from within these
-nodes — deterministically where the business logic is well defined (e.g.
-always check payments for a duplicate-charge complaint), and via the LLM
-for judgment calls (classification, drafting the reply, escalation calls
-that require weighing policy text against the specifics of the complaint).
+nodes — deterministically where the business logic is well defined, and via
+the LLM for judgment calls (classification, drafting replies, escalation
+calls that require weighing policy text against the specifics of the
+complaint).
 
-The graph is compiled with `interrupt_before=["incorporate_reply"]`, which
-is what makes this a real conversation rather than a one-shot pipeline: once
-`determine_action` runs, the agent already knows the category, the trip/order
-details, and the draft refund — but instead of immediately resolving the
-case, it asks the rider ONE confirming question that references those real
-details (and invites anything else about the ride they want to mention). The
-graph then pauses. `continue_conversation()` resumes it once the rider
-replies, folding their answer into the final response instead of ending on
-a refund number nobody confirmed.
+The graph is compiled with three interrupt points —
+`interrupt_before=["capture_ride_id", "capture_problem", "incorporate_reply"]`
+— which is what makes this a real multi-turn conversation:
+
+1. `capture_ride_id` — pauses right after the agent asks for the ride/order
+   ID (or immediately proceeds past this whole leg if one was already
+   supplied, e.g. via a quick-fill shortcut in the UI). Loops back and asks
+   again if the reply doesn't parse into an ID, or the ID doesn't match a
+   real trip/order.
+2. `capture_problem` — pauses right after the agent presents the looked-up
+   trip/order details and asks how it went / what the problem was. The
+   rider's reply here becomes the actual complaint text used for
+   classification.
+3. `incorporate_reply` — pauses right after the agent asks ONE confirming
+   question referencing the real details and a draft resolution. Only after
+   this replies does the agent finalize a refund and create the ticket.
+
+`start_conversation()` drives the graph to the first pause; `continue_conversation()`
+resumes from whichever pause it's currently at using the rider's latest
+reply; `get_pending_question()` tells the API layer which question (if any)
+is still outstanding.
 """
+import re
 import uuid
 
 from langchain_core.prompts import ChatPromptTemplate
@@ -48,22 +71,124 @@ settings = get_settings()
 
 ALWAYS_ESCALATE_CATEGORIES = {IssueCategory.unsafe_driving.value}
 
+ID_PATTERN = re.compile(r"\b(trip|order)_[A-Za-z0-9_]+\b", re.IGNORECASE)
 
-def node_classify(state: AgentState) -> AgentState:
-    result = classify_issue(state["complaint_text"])
-    return {"category": result.category}
+
+def node_start_router(state: AgentState) -> AgentState:
+    # Identity write (graph nodes must write to at least one channel) — this
+    # node exists purely so we have somewhere to hang the entry conditional.
+    return {"user_id": state["user_id"]}
+
+
+def route_needs_id(state: AgentState) -> str:
+    return "has_id" if (state.get("trip_id") or state.get("order_id")) else "needs_id"
+
+
+GREETING_ID_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "You are an Uber support agent starting a new conversation. Greet the "
+            "rider/customer warmly (say hi) and ask them for their ride ID or order ID "
+            "so you can pull up the details — mention they can find it in their trip "
+            "history or order confirmation. If `previous_attempt_failed` is true, skip "
+            "the full greeting (you've already said hi) — just briefly acknowledge that "
+            "the ID they gave didn't match anything in the system and ask them to "
+            "double-check and resend it. Keep it to 1-2 sentences, friendly and brief.",
+        ),
+        ("human", "Previous attempt failed: {previous_attempt_failed}"),
+    ]
+)
+
+
+def node_greet_and_ask_id(state: AgentState) -> AgentState:
+    llm = ChatOpenAI(model=settings.llm_model, api_key=settings.openai_api_key, temperature=0.5)
+    chain = GREETING_ID_PROMPT | llm
+    result = chain.invoke({"previous_attempt_failed": state.get("id_lookup_failed", False)})
+    return {"id_request_question": result.content}
+
+
+def node_capture_ride_id(state: AgentState) -> AgentState:
+    """Pass-through boundary — interrupt_before pauses right before this
+    runs, so by the time it executes, state["user_reply"] already holds the
+    rider's answer. Parses a trip_/order_ id out of free text, keeping any
+    extra detail they included alongside it."""
+    reply = (state.get("user_reply") or "").strip()
+    match = ID_PATTERN.search(reply)
+
+    if not match:
+        return {"id_lookup_failed": True, "trip_id": None, "order_id": None}
+
+    full_id = match.group(0)
+    updates: AgentState = {"id_lookup_failed": False}
+    if full_id.lower().startswith("trip_"):
+        updates["trip_id"] = full_id
+        updates["order_id"] = None
+    else:
+        updates["order_id"] = full_id
+        updates["trip_id"] = None
+    return updates
+
+
+def route_after_capture(state: AgentState) -> str:
+    return "retry" if state.get("id_lookup_failed") else "proceed"
 
 
 def node_retrieve_info(state: AgentState) -> AgentState:
     trip_id, order_id = state.get("trip_id"), state.get("order_id")
     trip_details = None
     payment_details = None
+    lookup_failed = False
 
     if trip_id or order_id:
         trip_details = get_trip_details.invoke({"trip_id": trip_id, "order_id": order_id})
         payment_details = check_payment.invoke({"trip_id": trip_id, "order_id": order_id})
+        if isinstance(trip_details, dict) and trip_details.get("error"):
+            lookup_failed = True
 
-    return {"trip_details": trip_details, "payment_details": payment_details}
+    return {"trip_details": trip_details, "payment_details": payment_details, "id_lookup_failed": lookup_failed}
+
+
+def route_after_retrieve(state: AgentState) -> str:
+    return "retry" if state.get("id_lookup_failed") else "proceed"
+
+
+PRESENT_DETAILS_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "You are an Uber support agent. You just looked up the rider/customer's "
+            "trip or order using the ID they gave you. Briefly confirm what you found — "
+            "mention concrete real details (addresses, driver name, item names, amounts, "
+            "restaurant, whatever is relevant) so it's obvious you actually pulled up "
+            "their case. Then ask an open question inviting them to explain how it went "
+            "and what the problem was (one natural question covering both, not two "
+            "separate ones). Keep it to 2-3 sentences, warm and conversational. Do not "
+            "guess at what might be wrong — you don't know yet.",
+        ),
+        ("human", "Trip/order details: {trip_details}"),
+    ]
+)
+
+
+def node_present_details_ask_problem(state: AgentState) -> AgentState:
+    llm = ChatOpenAI(model=settings.llm_model, api_key=settings.openai_api_key, temperature=0.5)
+    chain = PRESENT_DETAILS_PROMPT | llm
+    result = chain.invoke({"trip_details": state.get("trip_details")})
+    return {"problem_question": result.content}
+
+
+def node_capture_problem(state: AgentState) -> AgentState:
+    """Pass-through boundary — interrupt_before pauses right before this
+    runs. The rider's reply to "how did it go / what happened" becomes the
+    actual complaint text that drives classification from here on."""
+    reply = (state.get("user_reply") or "").strip()
+    return {"complaint_text": reply or "(no details provided)"}
+
+
+def node_classify(state: AgentState) -> AgentState:
+    result = classify_issue(state["complaint_text"])
+    return {"category": result.category}
 
 
 def node_search_policy(state: AgentState) -> AgentState:
@@ -96,6 +221,15 @@ def node_determine_action(state: AgentState) -> AgentState:
             payment_details["duplicate_amount_usd"] >= 150:
         escalate = True
         escalation_reason = "Duplicate charge amount exceeds $150 auto-resolution limit."
+
+    # A refund was already issued for this exact trip/order in an earlier
+    # conversation — never auto-approve a second one, always kick it to a human.
+    if refund_result.get("already_refunded"):
+        escalate = True
+        escalation_reason = (
+            f"Duplicate refund request — ticket {refund_result.get('prior_ticket_id')} already refunded "
+            f"${refund_result.get('prior_refund_amount_usd', 0):.2f} for this trip/order."
+        )
 
     recommended_action = refund_result.get("explanation") or "Review complaint and respond with policy guidance."
 
@@ -155,12 +289,8 @@ def node_ask_confirmation(state: AgentState) -> AgentState:
 
 
 def node_incorporate_reply(state: AgentState) -> AgentState:
-    """Pass-through boundary node. The graph is compiled with
-    `interrupt_before=["incorporate_reply"]`, so execution pauses right
-    before this runs. By the time it actually executes (on resume),
-    `state["user_reply"]` has already been written via `graph.update_state`.
-    Nothing else to compute here — its job is purely to mark the point where
-    the paused conversation picks back up."""
+    """Pass-through boundary node. Nothing else to compute here — its job is
+    purely to mark the point where the paused conversation picks back up."""
     return {"user_reply": state.get("user_reply") or "(no reply provided)"}
 
 
@@ -284,8 +414,13 @@ def node_finalize_ticket(state: AgentState) -> AgentState:
 def build_graph():
     graph = StateGraph(AgentState)
 
-    graph.add_node("classify", node_classify)
+    graph.add_node("start_router", node_start_router)
+    graph.add_node("greet_and_ask_id", node_greet_and_ask_id)
+    graph.add_node("capture_ride_id", node_capture_ride_id)
     graph.add_node("retrieve_info", node_retrieve_info)
+    graph.add_node("present_details_ask_problem", node_present_details_ask_problem)
+    graph.add_node("capture_problem", node_capture_problem)
+    graph.add_node("classify", node_classify)
     graph.add_node("search_policy", node_search_policy)
     graph.add_node("determine_action", node_determine_action)
     graph.add_node("ask_confirmation", node_ask_confirmation)
@@ -293,9 +428,20 @@ def build_graph():
     graph.add_node("generate_response", node_generate_response)
     graph.add_node("finalize_ticket", node_finalize_ticket)
 
-    graph.set_entry_point("classify")
-    graph.add_edge("classify", "retrieve_info")
-    graph.add_edge("retrieve_info", "search_policy")
+    graph.set_entry_point("start_router")
+    graph.add_conditional_edges(
+        "start_router", route_needs_id, {"has_id": "retrieve_info", "needs_id": "greet_and_ask_id"}
+    )
+    graph.add_edge("greet_and_ask_id", "capture_ride_id")
+    graph.add_conditional_edges(
+        "capture_ride_id", route_after_capture, {"retry": "greet_and_ask_id", "proceed": "retrieve_info"}
+    )
+    graph.add_conditional_edges(
+        "retrieve_info", route_after_retrieve, {"retry": "greet_and_ask_id", "proceed": "present_details_ask_problem"}
+    )
+    graph.add_edge("present_details_ask_problem", "capture_problem")
+    graph.add_edge("capture_problem", "classify")
+    graph.add_edge("classify", "search_policy")
     graph.add_edge("search_policy", "determine_action")
     graph.add_edge("determine_action", "ask_confirmation")
     graph.add_edge("ask_confirmation", "incorporate_reply")
@@ -303,10 +449,12 @@ def build_graph():
     graph.add_edge("generate_response", "finalize_ticket")
     graph.add_edge("finalize_ticket", END)
 
-    # The graph pauses right before `incorporate_reply` — i.e. immediately
-    # after the confirming question is composed — and waits for
-    # `continue_conversation()` to supply `user_reply` and resume it.
-    return graph.compile(checkpointer=MemorySaver(), interrupt_before=["incorporate_reply"])
+    # Three pause points, matching a real intake conversation: get the ID,
+    # find out what happened, confirm before resolving.
+    return graph.compile(
+        checkpointer=MemorySaver(),
+        interrupt_before=["capture_ride_id", "capture_problem", "incorporate_reply"],
+    )
 
 
 _compiled_graph = None
@@ -319,41 +467,67 @@ def get_graph():
     return _compiled_graph
 
 
-def start_conversation(
-    session_id: str, user_id: str, complaint_text: str, trip_id: str | None = None, order_id: str | None = None
-) -> AgentState:
-    """Runs the graph from the top through `ask_confirmation`, then pauses.
-    `session_id` is used as the LangGraph thread_id, so `continue_conversation`
-    can resume this exact conversation later."""
+def get_pending_question(session_id: str) -> tuple[bool, str | None]:
+    """Inspects a paused (or completed) conversation and returns
+    (is_paused, question_to_show). Used by the API layer after every turn to
+    decide whether the conversation is still going and what to say next."""
     graph = get_graph()
-    initial_state: AgentState = {
-        "user_id": user_id,
-        "trip_id": trip_id,
-        "order_id": order_id,
-        "complaint_text": complaint_text,
-    }
     config = {"configurable": {"thread_id": session_id}}
-    state = graph.invoke(initial_state, config=config)
-    return state
+    snapshot = graph.get_state(config)
+    next_nodes = snapshot.next
+    if not next_nodes:
+        return False, None
+    if next_nodes[0] == "capture_ride_id":
+        return True, snapshot.values.get("id_request_question")
+    if next_nodes[0] == "capture_problem":
+        return True, snapshot.values.get("problem_question")
+    if next_nodes[0] == "incorporate_reply":
+        return True, snapshot.values.get("confirmation_question")
+    return True, None
+
+
+def start_conversation(
+    session_id: str, user_id: str, trip_id: str | None = None, order_id: str | None = None
+) -> AgentState:
+    """Runs the graph from the top until the first pause: a greeting + ID
+    request if none was given, or straight to "here's what I found, what
+    happened?" if it was. `session_id` is used as the LangGraph thread_id."""
+    graph = get_graph()
+    initial_state: AgentState = {"user_id": user_id, "trip_id": trip_id, "order_id": order_id}
+    config = {"configurable": {"thread_id": session_id}}
+    return graph.invoke(initial_state, config=config)
 
 
 def continue_conversation(session_id: str, user_reply: str) -> AgentState:
-    """Resumes a paused conversation with the rider's reply to the
-    confirming question, running it through to a finalized ticket."""
+    """Resumes a paused conversation with the rider's latest reply — this
+    might resolve an ID request, resolve "what happened", resolve the
+    confirming question (running through to a finalized ticket), or, if
+    still not enough, pause again. Call `get_pending_question()` afterward
+    to see whether it's still going."""
     graph = get_graph()
     config = {"configurable": {"thread_id": session_id}}
     graph.update_state(config, {"user_reply": user_reply})
-    final_state = graph.invoke(None, config=config)
-    return final_state
+    return graph.invoke(None, config=config)
 
 
 def run_agent(user_id: str, complaint_text: str, trip_id: str | None = None, order_id: str | None = None) -> AgentState:
     """One-shot helper kept for backward compatibility (e.g. the /api/complaints
-    endpoint, or scripted/API testing). Internally it still goes through the
-    same confirmation step, but auto-supplies a generic confirmation instead
-    of pausing for a real user — new integrations should prefer the
-    /api/chat/start + /api/chat/{id}/reply flow instead, which is a real
-    conversation."""
+    endpoint, or scripted/API testing) — that endpoint requires a trip_id/order_id
+    upfront, so this skips straight past the ID-request leg, auto-supplies
+    `complaint_text` as the answer to "what happened", and auto-confirms the
+    final confirming question. New integrations should prefer the
+    /api/chat/start + /api/chat/{id}/reply flow instead, which is a real,
+    multi-turn conversation."""
     session_id = f"oneshot_{uuid.uuid4().hex[:12]}"
-    start_conversation(session_id, user_id, complaint_text, trip_id, order_id)
-    return continue_conversation(session_id, "Yes, that's correct — please go ahead.")
+    start_conversation(session_id, user_id, trip_id, order_id)
+
+    auto_replies = [complaint_text, "Yes, that's correct — please go ahead."]
+    paused, _ = get_pending_question(session_id)
+    idx = 0
+    while paused and idx < 5:
+        reply = auto_replies[idx] if idx < len(auto_replies) else "Yes, please proceed."
+        continue_conversation(session_id, reply)
+        idx += 1
+        paused, _ = get_pending_question(session_id)
+
+    return get_graph().get_state({"configurable": {"thread_id": session_id}}).values

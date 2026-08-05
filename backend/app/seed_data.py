@@ -154,7 +154,46 @@ def seed():
             completed_at=now - timedelta(hours=1, minutes=45),
         )
 
-        db.add_all([t1, t2, t3, t4, t5, t6, t7, t8])
+        # --- Trip 9: disputed cancellation fee — small, single-fee, no escalation ---
+        t9 = Trip(
+            id="trip_feedispute1",
+            rider_id="user_1011",
+            rider_name="Noah Bennett",
+            driver_id="driver_509",
+            driver_name="Ivy C.",
+            pickup_address="88 Cedar Ln, Springfield",
+            dropoff_address="88 Cedar Ln, Springfield",
+            requested_pickup_address="88 Cedar Ln, Springfield",
+            status=TripStatus.cancelled,
+            fare_usd=0.0,
+            distance_miles=0.0,
+            requested_at=now - timedelta(hours=1, minutes=20),
+            completed_at=None,
+            cancellation_fee_usd=7.50,
+        )
+
+        # --- Trip 10: disputed cleaning fee large enough to trigger the generic
+        # $100 refund-threshold escalation — proves the threshold check applies
+        # to the new category too, not just the original ones ---
+        t10 = Trip(
+            id="trip_feedispute2",
+            rider_id="user_1012",
+            rider_name="Layla Haddad",
+            driver_id="driver_510",
+            driver_name="Owen R.",
+            pickup_address="14 Birchwood Ct, Springfield",
+            dropoff_address="Springfield Amphitheater",
+            requested_pickup_address="14 Birchwood Ct, Springfield",
+            status=TripStatus.completed,
+            fare_usd=22.00,
+            distance_miles=7.5,
+            requested_at=now - timedelta(hours=10),
+            completed_at=now - timedelta(hours=9, minutes=30),
+            toll_fee_usd=4.25,
+            cleaning_fee_usd=125.00,
+        )
+
+        db.add_all([t1, t2, t3, t4, t5, t6, t7, t8, t9, t10])
         db.flush()
 
         # Payments
@@ -182,7 +221,12 @@ def seed():
         p8 = Payment(trip_id=t8.id, amount_usd=15.00, status=PaymentStatus.charged,
                       charged_at=t8.completed_at, card_last4="8823")
 
-        db.add_all([p1, p2a, p2b, p3, p4, p5, p6, p7a, p7b, p8])
+        p9 = Payment(trip_id=t9.id, amount_usd=7.50, status=PaymentStatus.charged,
+                      charged_at=t9.requested_at, card_last4="3391")
+        p10 = Payment(trip_id=t10.id, amount_usd=22.00 + 4.25 + 125.00, status=PaymentStatus.charged,
+                       charged_at=t10.completed_at, card_last4="6602")
+
+        db.add_all([p1, p2a, p2b, p3, p4, p5, p6, p7a, p7b, p8, p9, p10])
 
         # --- Order: Uber Eats missing item ---
         o1 = Order(
