@@ -31,8 +31,10 @@ The graph is compiled with three interrupt points —
 1. `capture_ride_id` — pauses right after the agent asks for the ride/order
    ID (or immediately proceeds past this whole leg if one was already
    supplied, e.g. via a quick-fill shortcut in the UI). Loops back and asks
-   again if the reply doesn't parse into an ID, or the ID doesn't match a
-   real trip/order.
+   again if the reply doesn't parse into an ID ("no_id_found") or the ID
+   doesn't match a real trip/order ("not_found") — these are tracked as
+   distinct `id_failure_reason` values so the retry prompt gives specific
+   feedback instead of one generic "that didn't work, try again" message.
 2. `capture_problem` — pauses right after the agent presents the looked-up
    trip/order details and asks how it went / what the problem was. The
    rider's reply here becomes the actual complaint text used for
@@ -91,12 +93,23 @@ GREETING_ID_PROMPT = ChatPromptTemplate.from_messages(
             "You are an Uber support agent starting a new conversation. Greet the "
             "rider/customer warmly (say hi) and ask them for their ride ID or order ID "
             "so you can pull up the details — mention they can find it in their trip "
-            "history or order confirmation. If `previous_attempt_failed` is true, skip "
-            "the full greeting (you've already said hi) — just briefly acknowledge that "
-            "the ID they gave didn't match anything in the system and ask them to "
-            "double-check and resend it. Keep it to 1-2 sentences, friendly and brief.",
+            "history or order confirmation, and that it looks like trip_xxxxxxxxxx or "
+            "order_xxxxxxxxxx.\n\n"
+            "Use `failure_reason` to decide how to respond — these are two DIFFERENT "
+            "problems and must not get the same generic reply:\n"
+            "- 'no_id_found': their last message didn't contain anything shaped like a "
+            "ride or order ID at all. Skip the full greeting (already said hi) — briefly "
+            "say you didn't spot an ID in that, and ask them to paste it in exactly as "
+            "shown in the app (starts with trip_ or order_).\n"
+            "- 'not_found': their message DID contain something shaped like an ID "
+            "(`last_attempted_id`), but it doesn't match any trip or order in the "
+            "system. Skip the full greeting — briefly say you looked up "
+            "`last_attempted_id` specifically and couldn't find a match, and ask them to "
+            "double-check for a typo or confirm it's from this account.\n"
+            "- empty/none: this is the first ask — use the full warm greeting.\n"
+            "Keep it to 1-2 sentences, friendly and brief.",
         ),
-        ("human", "Previous attempt failed: {previous_attempt_failed}"),
+        ("human", "failure_reason: {failure_reason}\nlast_attempted_id: {last_attempted_id}"),
     ]
 )
 
@@ -104,7 +117,12 @@ GREETING_ID_PROMPT = ChatPromptTemplate.from_messages(
 def node_greet_and_ask_id(state: AgentState) -> AgentState:
     llm = ChatOpenAI(model=settings.llm_model, api_key=settings.openai_api_key, temperature=0.5)
     chain = GREETING_ID_PROMPT | llm
-    result = chain.invoke({"previous_attempt_failed": state.get("id_lookup_failed", False)})
+    result = chain.invoke(
+        {
+            "failure_reason": state.get("id_failure_reason") or "",
+            "last_attempted_id": state.get("last_attempted_id") or "n/a",
+        }
+    )
     return {"id_request_question": result.content}
 
 
@@ -112,15 +130,30 @@ def node_capture_ride_id(state: AgentState) -> AgentState:
     """Pass-through boundary — interrupt_before pauses right before this
     runs, so by the time it executes, state["user_reply"] already holds the
     rider's answer. Parses a trip_/order_ id out of free text, keeping any
-    extra detail they included alongside it."""
+    extra detail they included alongside it.
+
+    Only validates FORMAT here (does the reply contain anything shaped like
+    an id at all) — whether that id actually exists is checked afterward in
+    node_retrieve_info, which sets its own, distinct failure reason so the
+    retry prompt can tell the two apart."""
     reply = (state.get("user_reply") or "").strip()
     match = ID_PATTERN.search(reply)
 
     if not match:
-        return {"id_lookup_failed": True, "trip_id": None, "order_id": None}
+        return {
+            "id_lookup_failed": True,
+            "id_failure_reason": "no_id_found",
+            "trip_id": None,
+            "order_id": None,
+            "last_attempted_id": None,
+        }
 
     full_id = match.group(0)
-    updates: AgentState = {"id_lookup_failed": False}
+    updates: AgentState = {
+        "id_lookup_failed": False,
+        "id_failure_reason": None,
+        "last_attempted_id": full_id,
+    }
     if full_id.lower().startswith("trip_"):
         updates["trip_id"] = full_id
         updates["order_id"] = None
@@ -135,18 +168,29 @@ def route_after_capture(state: AgentState) -> str:
 
 
 def node_retrieve_info(state: AgentState) -> AgentState:
+    """Existence check — the id passed format validation in
+    node_capture_ride_id, but that only proves it was SHAPED correctly, not
+    that it refers to a real trip/order. This is where that's actually
+    verified against the database."""
     trip_id, order_id = state.get("trip_id"), state.get("order_id")
     trip_details = None
     payment_details = None
     lookup_failed = False
+    failure_reason = None
 
     if trip_id or order_id:
         trip_details = get_trip_details.invoke({"trip_id": trip_id, "order_id": order_id})
         payment_details = check_payment.invoke({"trip_id": trip_id, "order_id": order_id})
         if isinstance(trip_details, dict) and trip_details.get("error"):
             lookup_failed = True
+            failure_reason = "not_found"
 
-    return {"trip_details": trip_details, "payment_details": payment_details, "id_lookup_failed": lookup_failed}
+    return {
+        "trip_details": trip_details,
+        "payment_details": payment_details,
+        "id_lookup_failed": lookup_failed,
+        "id_failure_reason": failure_reason,
+    }
 
 
 def route_after_retrieve(state: AgentState) -> str:

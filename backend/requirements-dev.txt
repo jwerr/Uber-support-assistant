@@ -1,2 +1,16 @@
--r requirements.txt
+# Deliberately NOT `-r requirements.txt` — the test suite (see
+# tests/conftest.py) points everything at a throwaway SQLite file, so
+# psycopg2-binary (the Postgres driver) is never actually used and doesn't
+# need to be installed. That matters because psycopg2-binary==2.9.9 has no
+# prebuilt wheel for newer Python versions (3.13+) and fails to compile
+# from source on some machines/toolchains. Same reasoning excludes
+# chromadb/langchain-chroma: nothing in tests/ calls search_support_policy,
+# the only place that imports them.
+sqlalchemy==2.0.35
+redis==5.0.8
+pydantic==2.9.2
+python-dotenv==1.0.1
+langgraph==0.2.34
+langchain==0.3.1
+langchain-openai==0.2.1
 pytest==8.3.3
